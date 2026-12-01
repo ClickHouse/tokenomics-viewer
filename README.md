@@ -82,6 +82,8 @@ command to use. It does not edit shell startup files.
   usage is unavailable and they
   never change exact token, request, cost, agent, or service-mode totals.
 
+![Tokenomics Viewer Analyst view showing API cost, service mode totals, token flow, project cost, model breakdown, and diagnostics](docs/images/analyst-dashboard.png)
+
 Cost estimates are analytical aids, not billing statements. Subscription usage,
 negotiated rates, batch pricing, missing service-tier markers, and unrecognized
 models can differ from the standard API-equivalent catalog.
