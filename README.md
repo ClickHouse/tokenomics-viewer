@@ -82,6 +82,8 @@ command to use. It does not edit shell startup files.
   usage is unavailable and they
   never change exact token, request, cost, agent, or service-mode totals.
 
+![Tokenomics Viewer Analyst view showing API cost, service mode totals, token flow, project cost, model breakdown, and diagnostics](docs/images/analyst-dashboard.png)
+
 Cost estimates are analytical aids, not billing statements. Subscription usage,
 negotiated rates, batch pricing, missing service-tier markers, and unrecognized
 models can differ from the standard API-equivalent catalog.
@@ -688,6 +690,29 @@ node --test
 node --check app.js
 node --check launcher.js
 ```
+
+### Regenerating README Screenshots
+
+`scripts/render-demo-screenshots.js` generates a deterministic 15-day synthetic
+dataset under an isolated temporary directory, syncs it into a temporary
+ClickHouse server through `clickhousectl` (or falls back to SQLite when
+`clickhousectl` is not installed), starts a loopback dashboard server, and
+captures full-page screenshots without reading your local session logs.
+
+Because this repository has no npm dependencies, install Playwright in a
+scratch directory once and point `PLAYWRIGHT_MODULE` at it:
+
+```bash
+mkdir -p /tmp/tokenomics-playwright
+npm --prefix /tmp/tokenomics-playwright install playwright
+/tmp/tokenomics-playwright/node_modules/.bin/playwright install chromium
+PLAYWRIGHT_MODULE=/tmp/tokenomics-playwright/node_modules/playwright \
+  node scripts/render-demo-screenshots.js
+```
+
+Pass `--overview-output <path>` to capture the Overview page in the same run,
+`--db-engine sqlite` to force SQLite, or `--serve-only` to keep the synthetic
+dashboard running at `http://127.0.0.1:8795` for interactive inspection.
 
 The implementation is organized by responsibility:
 
