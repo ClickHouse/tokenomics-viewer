@@ -36,7 +36,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: "26.15.1"
       - name: Verify the Node to Swift contract fixture
         run: |
           node scripts/generate-macos-summary-fixture.js

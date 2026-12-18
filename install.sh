@@ -9,6 +9,9 @@ RELEASES_DIR="$INSTALL_ROOT/releases"
 RUNTIME_DIR="$INSTALL_ROOT/runtime"
 LOCK_DIR="$INSTALL_ROOT/.install-lock"
 WORK_DIR=""
+# CVE-2026-143945 affects Node.js 26.0.0-26.15.0. 26.15.1 is the first fixed 26 release.
+NODE_DIST_VERSION=v26.15.1
+NODE_MIN_VERSION=26.15.1
 
 say() {
   printf '%s\n' "$*"
@@ -36,8 +39,23 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "required command not found: $1"
 }
 
-node_major() {
-  "$1" --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\).*/\1/p'
+node_runtime_code() {
+  "$1" --version 2>/dev/null | awk '
+    /^v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$/ {
+      split(substr($0, 2), p, ".")
+      printf "%d\n", p[1] * 1000000 + p[2] * 1000 + p[3]
+      exit
+    }
+  '
+}
+
+minimum_node_code() {
+  printf '%s\n' "$NODE_MIN_VERSION" | awk -F. '
+    /^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$/ {
+      printf "%d\n", $1 * 1000000 + $2 * 1000 + $3
+      exit
+    }
+  '
 }
 
 download() {
@@ -70,18 +88,18 @@ install_node() {
   esac
 
   checksums="$WORK_DIR/SHASUMS256.txt"
-  download "https://nodejs.org/dist/latest-v26.x/SHASUMS256.txt" "$checksums"
+  download "https://nodejs.org/dist/$NODE_DIST_VERSION/SHASUMS256.txt" "$checksums"
   suffix="-$node_platform-$node_arch.tar.gz"
   archive_name=$(awk -v suffix="$suffix" '
     index($2, suffix) == length($2) - length(suffix) + 1 { print $2; exit }
   ' "$checksums")
-  [ -n "$archive_name" ] || fail "no Node.js 26 build found for $node_platform-$node_arch"
+  [ -n "$archive_name" ] || fail "no Node.js $NODE_DIST_VERSION build found for $node_platform-$node_arch"
   expected=$(awk -v name="$archive_name" '$2 == name { print $1; exit }' "$checksums")
   [ -n "$expected" ] || fail "Node.js checksum entry is missing"
 
   archive="$WORK_DIR/$archive_name"
-  say "Downloading Node.js 26 for $node_platform-$node_arch..."
-  download "https://nodejs.org/dist/latest-v26.x/$archive_name" "$archive"
+  say "Downloading Node.js $NODE_DIST_VERSION for $node_platform-$node_arch..."
+  download "https://nodejs.org/dist/$NODE_DIST_VERSION/$archive_name" "$archive"
   verify_sha256 "$expected" "$archive"
 
   extracted="$WORK_DIR/node-extracted"
@@ -97,18 +115,20 @@ install_node() {
 }
 
 select_node() {
+  minimum=$(minimum_node_code)
+  [ -n "$minimum" ] || fail "invalid Node.js minimum version: $NODE_MIN_VERSION"
   if [ -n "${TOKENOMICS_NODE_BIN:-}" ]; then
     NODE_BIN=$TOKENOMICS_NODE_BIN
     [ -x "$NODE_BIN" ] || fail "TOKENOMICS_NODE_BIN is not executable: $NODE_BIN"
-    major=$(node_major "$NODE_BIN")
-    [ -n "$major" ] && [ "$major" -ge 26 ] || fail "TOKENOMICS_NODE_BIN must be Node.js 26 or newer"
+    code=$(node_runtime_code "$NODE_BIN")
+    [ -n "$code" ] && [ "$code" -ge "$minimum" ] || fail "TOKENOMICS_NODE_BIN must be Node.js $NODE_MIN_VERSION or newer"
     return
   fi
 
   candidate=$(command -v node 2>/dev/null || true)
   if [ -n "$candidate" ]; then
-    major=$(node_major "$candidate")
-    if [ -n "$major" ] && [ "$major" -ge 26 ]; then
+    code=$(node_runtime_code "$candidate")
+    if [ -n "$code" ] && [ "$code" -ge "$minimum" ]; then
       NODE_BIN=$candidate
       return
     fi
