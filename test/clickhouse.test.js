@@ -2304,6 +2304,33 @@ test("ClickHouse rejects a stale concurrent checkpoint and keeps the stable-epoc
   });
 });
 
+test("ClickHouse imports complete Copilot journals without a trailing newline and replaces edited requests", async () => {
+  const home = fs.mkdtempSync(Path.join(os.tmpdir(), "tokenomics-ch-copilot-"));
+  const cli = Path.join(home, ".copilot", "session-state", "one", "events.jsonl");
+  const vscode = Path.join(home, ".config", "Code", "User", "workspaceStorage", "two", "chatSessions", "chat.jsonl");
+  for (const file of [cli, vscode]) fs.mkdirSync(Path.dirname(file), { recursive: true });
+  fs.writeFileSync(cli, JSON.stringify({ type: "session.start", data: { producer: "copilot-agent" } }));
+  fs.writeFileSync(vscode, JSON.stringify({ kind: 0, v: {
+    responderUsername: "GitHub Copilot", requests: [{ promptTokens: 40 }],
+  } }));
+  const mock = createClickHouseServer();
+  await withServer(mock, async (clickhouseUrl) => {
+    const options = defaultOptions({ home, source: "copilot", dbEngine: "clickhouse", clickhouseUrl,
+      clickhouseDatabase: "tokenomics_copilot_test", strictJson: true });
+    const first = await syncDatabase(options);
+    assert.deepEqual(first.sessions.map(s => s.stats.observation.agent).sort(), ["copilot-cli", "copilot-vscode"]);
+    fs.appendFileSync(vscode, '\n' + JSON.stringify({ kind: 2, k: ["requests"], i: 0, v: [{ promptTokens: 5 }] }));
+    await syncDatabase(options);
+    const current = await syncDatabase(options);
+    assert.equal(current.sessions.length, 2);
+    const row = current.sessions.find(s => s.stats.observation.agent === "copilot-vscode").stats.observation;
+    assert.equal(row.requestCount, 1);
+    assert.equal(row.reportedPromptTokens, 5);
+    assert.equal(current.total.requests, 0);
+    assert.equal(mock.activeRows.sources.length, 3);
+  });
+});
+
 test("ClickHouse session segment aggregation preserves non-numeric metadata", async () => {
   const mock = createClickHouseServer();
   const sourcePath = "/tmp/observed-session-segments.jsonl";

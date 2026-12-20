@@ -4,14 +4,18 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const Path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 const test = require("node:test");
 const {
   buildReport,
   buildReportFromDatabase,
   discoverInputs,
+  renderReport,
   syncDatabase,
 } = require("../app");
 const { webSummary } = require("../lib/dashboard");
+const { sourceFingerprint } = require("../lib/core/derivation");
+const { UNKNOWN_MODEL } = require("../lib/core/report-model");
 const { adapterForPath } = require("../lib/ingest/harnesses");
 const { defaultOptions } = require("./support/fixtures");
 
@@ -225,6 +229,151 @@ test("Copilot CLI and VS Code counters remain observed-only and do not change ex
   assert.equal(summary.observedHarnesses.find((row) => row.agent === "copilot-cli").premiumRequests, 2);
   assert.equal(summary.observedHarnesses.find((row) => row.agent === "copilot-cli").aiUnits, 3);
   assert.equal(summary.observedHarnesses.find((row) => row.agent === "copilot-vscode").reportedCopilotCredits, 3.5);
+});
+
+test("Copilot text and dashboard report native counters separately, including explicit zero", async () => {
+  const home = tempHome();
+  const { cli, vscode } = copilotFixture(home);
+  const options = defaultOptions({ home, source: "copilot" });
+  const report = await buildReport(options);
+  const text = renderReport(report, options);
+  assert.match(text, /Observed Harness Coverage.*excluded from.*totals/i);
+  assert.match(text, /copilot-cli .*turns=1.*output_tokens=7.*premium_requests=2.*ai_units=3/);
+  assert.match(text, /copilot-vscode .*requests=2.*prompt_tokens=32.*completion_tokens=9.*credits=3.5.*tool_rounds=3/);
+  assert.doesNotMatch(text, /private-content-marker/);
+
+  // Group multiple sessions for the same agent and model without rounding
+  // missing counters to zero or mixing CLI and VS Code counters.
+  const other = Path.join(Path.dirname(cli), "..", "other", "events.jsonl");
+  writeJsonl(other, [
+    { type: "session.start", data: { producer: "copilot-agent", sessionId: "other" } },
+    { type: "assistant.message", data: { model: "claude-opus-5", turnId: "turn-2", outputTokens: 11 } },
+  ]);
+  writeJsonl(vscode, [{ kind: 0, v: { responderUsername: "GitHub Copilot", requests: [{ promptTokens: 0 }] } }]);
+  const summary = webSummary(await buildReport(options), options);
+  const [cliRow, vscodeRow] = summary.observedHarnesses;
+  assert.equal(cliRow.sessionCount, 2);
+  assert.equal(cliRow.reportedOutputTokens, 18);
+  assert.equal(cliRow.reportedPromptTokens, undefined);
+  assert.equal(vscodeRow.reportedPromptTokens, 0);
+  assert.equal(vscodeRow.reportedCompletionTokens, undefined);
+  assert.equal(summary.total.requests, 0);
+  assert.equal(summary.total.costUsd, 0);
+});
+
+test("VS Code replays request tail replacements, truncations and deleted fields", async () => {
+  const home = tempHome();
+  const { vscode } = copilotFixture(home);
+  writeJsonl(vscode, [
+    { kind: 0, v: { responderUsername: "GitHub Copilot", requests: [
+      { promptTokens: 10, completionTokens: 3, copilotCredits: 1 },
+      { promptTokens: 100, completionTokens: 20, copilotCredits: 5 },
+    ] } },
+    { kind: 2, k: ["requests"], i: 1, v: [
+      { promptTokens: 4, completionTokens: 2, copilotCredits: 0.75 },
+      { promptTokens: 900, completionTokens: 300 },
+    ] },
+    { kind: 2, k: ["requests"], i: 2 },
+    { kind: 3, k: ["requests", 0, "copilotCredits"] },
+    { kind: 3, k: ["requests", 1, "response", 0, "value"] },
+  ]);
+  const options = defaultOptions({ home, source: "copilot", strictJson: true });
+  const report = await buildReport(options);
+  const row = report.sessions.find(s => s.stats.observation.agent === "copilot-vscode").stats.observation;
+  assert.equal(row.requestCount, 2);
+  assert.equal(row.reportedPromptTokens, 14);
+  assert.equal(row.reportedCompletionTokens, 5);
+  assert.equal(row.reportedCopilotCredits, 0.75);
+  assert.equal(report.sources.parseErrors, 0);
+});
+
+test("VS Code keeps the snapshot identity after the last Copilot request is removed", async () => {
+  const home = tempHome();
+  const { cli, vscode } = copilotFixture(home);
+  writeJsonl(cli, [
+    { type: "session.start", data: { producer: "copilot-agent" } },
+    { type: "session.usage_checkpoint", data: { totalNanoAiu: 0, totalPremiumRequests: 0 } },
+  ]);
+  writeJsonl(vscode, [
+    { kind: 0, v: { requests: [{ modelId: "copilot/claude-sonnet-4-6", promptTokens: 16 }] } },
+    { kind: 2, k: ["requests"], i: 0 },
+  ]);
+  const options = defaultOptions({ home, source: "copilot", strictJson: true });
+  const report = await buildReport(options);
+  const text = renderReport(report, options);
+  assert.match(text, /copilot-cli .*turns=0.*premium_requests=0.*ai_units=0/);
+  assert.match(text, /copilot-vscode .*requests=0/);
+  assert.doesNotMatch(text, /prompt_tokens=|credits=/);
+  assert.equal(report.sources.parseErrors, 0);
+
+  // A new snapshot replaces the previous identity as well as its counters.
+  fs.appendFileSync(vscode, JSON.stringify({ kind: 0, v: { responderUsername: "Other", requests: [] } }) + "\n");
+  await assert.rejects(() => buildReport(options), /missing GitHub Copilot VS Code session shape/);
+});
+
+test("VS Code uses surviving request models before the current picker selection", async () => {
+  const home = tempHome();
+  const { vscode } = copilotFixture(home);
+  const records = [
+    { kind: 0, v: { inputState: { selectedModel: { identifier: "copilot/old" } },
+      requests: [{ modelId: "copilot/old" }] } },
+    { kind: 1, k: ["inputState", "selectedModel"], v: { identifier: "copilot/next" } },
+    { kind: 2, k: ["requests"], i: 0, v: [{ modelId: "copilot/current" }] },
+  ];
+  const options = defaultOptions({ home, source: "copilot", strictJson: true });
+  for (const [model, edit] of [
+    ["current", null],
+    ["next", { kind: 3, k: ["requests", 0, "modelId"] }],
+    ["edited", { kind: 1, k: ["inputState", "selectedModel", "identifier"], v: "copilot/edited" }],
+    ["edited", { kind: 1, k: ["inputState", "selectedModel", "name"], v: "Display name" }],
+    [UNKNOWN_MODEL, { kind: 3, k: ["inputState", "selectedModel", "identifier"] }],
+  ]) {
+    if (edit) records.push(edit);
+    writeJsonl(vscode, records);
+    const report = await buildReport(options);
+    const row = report.sessions.find(s => s.stats.observation.agent === "copilot-vscode").stats.observation;
+    assert.equal(row.model, model);
+  }
+});
+
+test("VS Code rejects malformed edits without dropping previous requests", async () => {
+  const home = tempHome();
+  const { vscode } = copilotFixture(home);
+  writeJsonl(vscode, [
+    { kind: 0, v: { responderUsername: "GitHub Copilot", requests: [] } },
+    { kind: 1, k: ["requests"], v: [{ promptTokens: 7 }] },
+    { kind: 2, k: ["requests"], i: 2, v: [] },
+    { kind: 2, k: ["requests"], i: 0, v: null },
+    { kind: 2, k: ["requests"] },
+  ]);
+  const report = await buildReport(defaultOptions({ home, source: "copilot" }));
+  assert.equal(report.sources.parseErrors, 3);
+  const row = report.sessions.find(s => s.stats.observation.agent === "copilot-vscode").stats.observation;
+  assert.equal(row.requestCount, 1);
+  assert.equal(row.reportedPromptTokens, 7);
+});
+
+test("SQLite refreshes unchanged legacy VS Code counters once without replaying CLI sessions", async () => {
+  const home = tempHome();
+  const { vscode } = copilotFixture(home);
+  const progress = [];
+  const options = defaultOptions({ home, source: "copilot", db: Path.join(home, "test.sqlite"),
+    onSyncProgress: event => progress.push(event) });
+  await syncDatabase(options);
+  const db = new DatabaseSync(options.db);
+  try {
+    const stat = fs.statSync(vscode);
+    const legacy = sourceFingerprint({ kind: "jsonl", size: stat.size, mtimeMs: stat.mtimeMs });
+    db.prepare("UPDATE sources SET fingerprint = ? WHERE source_path = ?").run(legacy, fs.realpathSync(vscode));
+    db.prepare("UPDATE sessions SET stats_json = '{}' WHERE source_path = ?").run(fs.realpathSync(vscode));
+  } finally {
+    db.close();
+  }
+  const refreshed = await syncDatabase(options);
+  assert.equal(progress.at(-1).changedSources, 1);
+  assert.equal(refreshed.sessions.find(s => s.stats.observation?.agent === "copilot-vscode").stats.observation.reportedPromptTokens, 32);
+  await syncDatabase(options);
+  assert.equal(progress.at(-1).changedSources, 0);
 });
 
 test("malformed Copilot journal records are isolated in lenient mode and throw in strict mode", async () => {

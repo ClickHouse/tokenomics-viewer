@@ -51,6 +51,15 @@ test("Codex usage derivation invalidates a colliding global analytics version", 
   assert.equal(sameAnalyticsDerivation(current, current), true);
 });
 
+test("Copilot VS Code replay changes the derivation while preserving source content identity", () => {
+  const previous = sourceFingerprint(sourceParts);
+  const current = sourceFingerprint({ ...sourceParts, copilotVscodeDerivationVersion: 1 });
+  assert.equal(sameSourceContentFingerprint(previous, current), true);
+  assert.equal(sameSourceFingerprint(previous, current), false);
+  assert.equal(sameAnalyticsDerivation(previous, current), false);
+  assert.equal(sameAnalyticsDerivation(current, current), true);
+});
+
 test("source fingerprints invalidate when the analytics derivation changes", () => {
   const current = sourceFingerprint(sourceParts);
   const analyticsChanged = sourceFingerprint(sourceParts, {
