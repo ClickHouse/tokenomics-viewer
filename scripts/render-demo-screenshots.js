@@ -1,28 +1,18 @@
 #!/usr/bin/env node
 "use strict";
 
-const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
-const http = require("node:http");
-const net = require("node:net");
 const os = require("node:os");
 const Path = require("node:path");
 
-const REPO_ROOT = Path.resolve(__dirname, "..");
-const APP_PATH = Path.join(REPO_ROOT, "app.js");
-const DEFAULT_OUTPUT = Path.join(REPO_ROOT, "docs/images/analyst-dashboard.png");
+const { startWebServer, syncDatabase } = require("../app");
+const { defaultOptions } = require("../lib/cli");
+
+const DEFAULT_OUTPUT = Path.resolve(__dirname, "../docs/images/analyst-dashboard.png");
 const DEFAULT_END_DATE = "2026-12-01";
 const DEFAULT_SEED = 20261201;
 const DEFAULT_DAYS = 15;
 const DEFAULT_VIEWPORT = { width: 1440, height: 960 };
-const HOST_SESSION_ENV_VARS = [
-  "CLAUDE_CONFIG_DIR",
-  "CLAUDE_CONFIG_DIRS",
-  "CODEX_HOME",
-  "OMP_HOME",
-  "GEMINI_TMP_DIR",
-  "QWEN_DATA_DIR",
-];
 
 const PROJECTS = [
   {
@@ -110,8 +100,8 @@ function generateDemoSessions(homeDir, options = {}) {
   const pick = (arr) => arr[Math.floor(rand() * arr.length)];
   const iso = (ms) => new Date(ms).toISOString();
 
-  fs.rmSync(homeDir, { recursive: true, force: true });
   fs.mkdirSync(homeDir, { recursive: true });
+  if (fs.readdirSync(homeDir).length) throw new Error("Demo directory must be empty");
 
   function writeClaudeSession(project, startMs, turns) {
     const sessionId = deterministicUuid(idRand);
@@ -396,10 +386,6 @@ Options:
   --output <path>              Analyst screenshot path (default: docs/images/analyst-dashboard.png)
   --overview-output <path>     Optional Overview screenshot path
   --view <analyst|overview>    Primary view for --output (default: analyst)
-  --db-engine <auto|clickhouse|sqlite>
-                               Storage engine for demo sync (default: auto)
-  --clickhouse-url <url>       Reuse an existing ClickHouse HTTP endpoint
-  --clickhouse-database <name> ClickHouse database name (default: tokenomics_demo)
   --end-date <YYYY-MM-DD|today>
                                Final date of the 15-day synthetic dataset (default: ${DEFAULT_END_DATE})
   --seed <int>                 PRNG seed for synthetic sessions (default: ${DEFAULT_SEED})
@@ -416,9 +402,6 @@ function parseArgs(argv, env = process.env) {
     output: DEFAULT_OUTPUT,
     overviewOutput: null,
     view: "analyst",
-    dbEngine: "auto",
-    clickhouseUrl: null,
-    clickhouseDatabase: "tokenomics_demo",
     endDate: DEFAULT_END_DATE,
     seed: DEFAULT_SEED,
     port: null,
@@ -438,23 +421,17 @@ function parseArgs(argv, env = process.env) {
     else if (arg === "--output") options.output = Path.resolve(next());
     else if (arg === "--overview-output") options.overviewOutput = Path.resolve(next());
     else if (arg === "--view") options.view = next();
-    else if (arg === "--db-engine") options.dbEngine = next();
-    else if (arg === "--clickhouse-url") options.clickhouseUrl = next();
-    else if (arg === "--clickhouse-database") options.clickhouseDatabase = next();
     else if (arg === "--end-date") options.endDate = next();
     else if (arg === "--seed") options.seed = Number(next());
     else if (arg === "--port") options.port = Number(next());
     else if (arg === "--playwright-module") options.playwrightModule = Path.resolve(next());
     else if (arg === "--serve-only") options.serveOnly = true;
     else if (arg === "--keep-temp") options.keepTemp = true;
-    else throw new Error(`Unknown argument: ${arg}`);
+    else throw new Error("Unknown argument. Run with --help for supported options.");
   }
 
   if (!["analyst", "overview"].includes(options.view)) {
     throw new Error("--view must be analyst or overview");
-  }
-  if (!["auto", "clickhouse", "sqlite"].includes(options.dbEngine)) {
-    throw new Error("--db-engine must be auto, clickhouse, or sqlite");
   }
   if (!Number.isInteger(options.seed)) {
     throw new Error("--seed must be an integer");
@@ -465,87 +442,35 @@ function parseArgs(argv, env = process.env) {
   return options;
 }
 
-function cleanChildEnv() {
-  const env = { ...process.env };
-  for (const key of HOST_SESSION_ENV_VARS) delete env[key];
-  return env;
-}
-
-function commandExists(name) {
-  const result = spawnSync(name, ["--version"], { stdio: "ignore" });
-  return result.status === 0;
-}
-
-function reserveFreePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-function httpGetOk(url) {
-  return new Promise((resolve) => {
-    const req = http.get(url, (res) => {
-      res.resume();
-      resolve(res.statusCode >= 200 && res.statusCode < 300);
-    });
-    req.on("error", () => resolve(false));
-    req.setTimeout(1500, () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
-}
-
-async function waitForUrl(url, timeoutMs = 20_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await httpGetOk(url)) return;
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`Timed out waiting for ${url}`);
-}
-
-function runSyncOrThrow(cmd, args, opts = {}) {
-  const result = spawnSync(cmd, args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    ...opts,
-  });
-  if (result.status !== 0) {
-    const stderr = (result.stderr || "").trim();
-    const stdout = (result.stdout || "").trim();
-    throw new Error(`${cmd} ${args.join(" ")} failed (exit ${result.status})\n${stderr || stdout}`);
-  }
-  return result;
+async function startDemoServer(tempDir, port = 0) {
+  const home = Path.join(tempDir, "home");
+  const options = {
+    ...defaultOptions({}),
+    home,
+    // Explicit inputs bypass host session discovery, including on manual refresh.
+    paths: [home],
+    dbEngine: "sqlite",
+    db: Path.join(tempDir, "demo.sqlite"),
+    strictJson: true,
+    progress: false,
+    webserverSync: false,
+    host: "127.0.0.1",
+    port,
+  };
+  const preloadedReport = await syncDatabase(options);
+  return startWebServer({ ...options, preloadedReport });
 }
 
 function resolvePlaywright(explicitPath) {
-  const candidates = explicitPath ? [explicitPath] : ["playwright"];
-  for (const candidate of candidates) {
-    try {
-      return require(candidate);
-    } catch {
-      // Try next candidate.
-    }
+  if (explicitPath) return require(explicitPath);
+  try {
+    return require("playwright");
+  } catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND") throw error;
+    throw new Error(
+      "Install Playwright and set PLAYWRIGHT_MODULE as described in the README, or use --serve-only.",
+    );
   }
-  const setupHint = [
-    "Playwright is required to capture screenshots, and this repository keeps zero npm dependencies.",
-    "Install Playwright in a scratch directory and pass PLAYWRIGHT_MODULE:",
-    "",
-    "  mkdir -p /tmp/tokenomics-playwright",
-    "  npm --prefix /tmp/tokenomics-playwright install playwright",
-    "  /tmp/tokenomics-playwright/node_modules/.bin/playwright install chromium",
-    "  PLAYWRIGHT_MODULE=/tmp/tokenomics-playwright/node_modules/playwright node scripts/render-demo-screenshots.js",
-    "",
-    "Or run with --serve-only to open the synthetic demo dashboard in your own browser.",
-  ].join("\n");
-  throw new Error(setupHint);
 }
 
 async function captureScreenshots(playwright, url, options) {
@@ -556,31 +481,20 @@ async function captureScreenshots(playwright, url, options) {
       deviceScaleFactor: 2,
     });
     const page = await context.newPage();
-    await page.goto(url, { waitUntil: "networkidle" });
-    await page.waitForTimeout(1200);
+    await page.goto(url);
+    await page.locator("#daily-token-hover-legend .legend-line").first().waitFor();
 
-    const takeOverview = async (dest) => {
+    const capture = async (view, dest) => {
+      await page.locator(`button[data-dashboard-mode="${view}"]`).click();
+      if (view === "analyst") {
+        await page.locator("#project-hover-legend .legend-line").first().waitFor();
+      }
       fs.mkdirSync(Path.dirname(dest), { recursive: true });
-      await page.getByRole("button", { name: /^overview$/i }).first().click();
-      await page.waitForTimeout(600);
-      await page.screenshot({ path: dest, fullPage: true });
+      await page.screenshot({ path: dest, fullPage: true, animations: "disabled" });
     };
 
-    const takeAnalyst = async (dest) => {
-      fs.mkdirSync(Path.dirname(dest), { recursive: true });
-      await page.getByRole("button", { name: /^analyst$/i }).first().click();
-      await page.waitForTimeout(1000);
-      await page.screenshot({ path: dest, fullPage: true });
-    };
-
-    if (options.overviewOutput) {
-      await takeOverview(options.overviewOutput);
-    }
-    if (options.view === "overview") {
-      await takeOverview(options.output);
-    } else {
-      await takeAnalyst(options.output);
-    }
+    if (options.overviewOutput) await capture("overview", options.overviewOutput);
+    await capture(options.view, options.output);
   } finally {
     await browser.close();
   }
@@ -600,32 +514,7 @@ async function main(argv = process.argv.slice(2)) {
 
   const tempDir = fs.mkdtempSync(Path.join(os.tmpdir(), "tokenomics-demo-render-"));
   const demoHome = Path.join(tempDir, "home");
-  const chDir = Path.join(tempDir, "ch");
-  const sqlitePath = Path.join(tempDir, "demo.sqlite");
-  const childEnv = cleanChildEnv();
-
-  let engine = options.dbEngine;
-  if (engine === "auto") {
-    engine = options.clickhouseUrl || commandExists("chctl") ? "clickhouse" : "sqlite";
-  }
-
-  let startedChctl = false;
-  let clickhouseUrl = options.clickhouseUrl;
-  let webProcess = null;
-  let succeeded = false;
-
-  const stopResources = () => {
-    if (webProcess && !webProcess.killed) {
-      webProcess.kill("SIGTERM");
-    }
-    if (startedChctl) {
-      spawnSync("chctl", ["local", "server", "stop", "tokenomics-demo-render"], {
-        cwd: chDir,
-        stdio: "ignore",
-      });
-    }
-  };
-
+  let server;
   try {
     const summary = generateDemoSessions(demoHome, {
       endDate: options.endDate,
@@ -635,102 +524,15 @@ async function main(argv = process.argv.slice(2)) {
       `Generated ${summary.sessions} synthetic sessions (${summary.totalTurns} turns, ${summary.startDate} to ${summary.endDate}) in ${demoHome}\n`,
     );
 
-    const storageArgs = [];
-    if (engine === "clickhouse") {
-      if (!clickhouseUrl) {
-        if (!commandExists("chctl")) {
-          throw new Error("chctl is not installed; install clickhousectl or pass --db-engine sqlite");
-        }
-        fs.mkdirSync(chDir, { recursive: true });
-        const chHttpPort = await reserveFreePort();
-        const chTcpPort = await reserveFreePort();
-        runSyncOrThrow(
-          "chctl",
-          [
-            "local",
-            "server",
-            "start",
-            "tokenomics-demo-render",
-            "--http-port",
-            String(chHttpPort),
-            "--tcp-port",
-            String(chTcpPort),
-          ],
-          { cwd: chDir, env: childEnv },
-        );
-        startedChctl = true;
-        clickhouseUrl = `http://127.0.0.1:${chHttpPort}`;
-        await waitForUrl(`${clickhouseUrl}/ping`);
-      }
-      storageArgs.push(
-        "--db-engine",
-        "clickhouse",
-        "--clickhouse-url",
-        clickhouseUrl,
-        "--clickhouse-database",
-        options.clickhouseDatabase,
-        "--clickhouse-reset",
-      );
-    } else {
-      storageArgs.push("--db-engine", "sqlite", "--db", sqlitePath);
-    }
-
-    const commonHomeArgs = [
-      "--home",
-      demoHome,
-      "--codex-home",
-      Path.join(demoHome, ".codex"),
-      "--omp-home",
-      Path.join(demoHome, ".omp"),
-    ];
-
-    process.stdout.write(`Syncing synthetic dataset into ${engine}...\n`);
-    runSyncOrThrow(
-      process.execPath,
-      [APP_PATH, "--sync", "--no-progress", ...storageArgs, ...commonHomeArgs],
-      { env: childEnv },
-    );
-
-    const webPort = options.port || (options.serveOnly ? 8795 : await reserveFreePort());
-    const serveStorageArgs = storageArgs.filter((arg) => arg !== "--clickhouse-reset");
-    webProcess = spawn(
-      process.execPath,
-      [
-        APP_PATH,
-        "--webserver",
-        "--no-sync",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        String(webPort),
-        ...serveStorageArgs,
-        ...commonHomeArgs,
-      ],
-      {
-        env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-
-    const webLogs = [];
-    webProcess.stdout.on("data", (chunk) => webLogs.push(chunk.toString()));
-    webProcess.stderr.on("data", (chunk) => webLogs.push(chunk.toString()));
-
-    const url = `http://127.0.0.1:${webPort}/`;
-    try {
-      await waitForUrl(url);
-    } catch (error) {
-      throw new Error(`${error.message}\nWebserver output:\n${webLogs.join("")}`);
-    }
-
+    server = await startDemoServer(tempDir, options.port ?? (options.serveOnly ? 8795 : 0));
+    const url = `http://127.0.0.1:${server.address().port}/`;
     if (options.serveOnly) {
-      process.stdout.write(`Demo dashboard running at ${url} (${engine})\n`);
-      process.stdout.write("Press Ctrl+C to stop.\n");
+      process.stdout.write(`Demo dashboard running at ${url} (SQLite)\nPress Ctrl+C to stop.\n`);
       await new Promise((resolve) => {
         process.once("SIGINT", resolve);
         process.once("SIGTERM", resolve);
+        server.once("close", resolve);
       });
-      succeeded = true;
       return;
     }
 
@@ -739,14 +541,12 @@ async function main(argv = process.argv.slice(2)) {
     if (options.overviewOutput) {
       process.stdout.write(`Wrote ${options.overviewOutput}\n`);
     }
-    succeeded = true;
   } finally {
-    stopResources();
-    if (succeeded && !options.keepTemp) {
+    if (server?.listening) await new Promise((resolve) => server.close(resolve));
+    await server?.syncController.waitForIdle();
+    if (!options.keepTemp) {
       fs.rmSync(tempDir, { recursive: true, force: true });
-    } else if (!succeeded) {
-      process.stderr.write(`Preserved temporary demo files for inspection at ${tempDir}\n`);
-    } else if (options.keepTemp) {
+    } else {
       process.stdout.write(`Kept temporary demo files at ${tempDir}\n`);
     }
   }
@@ -766,4 +566,5 @@ module.exports = {
   DEFAULT_SEED,
   generateDemoSessions,
   parseArgs,
+  startDemoServer,
 };

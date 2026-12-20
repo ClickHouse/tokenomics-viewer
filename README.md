@@ -694,25 +694,25 @@ node --check launcher.js
 ### Regenerating README Screenshots
 
 `scripts/render-demo-screenshots.js` generates a deterministic 15-day synthetic
-dataset under an isolated temporary directory, syncs it into a temporary
-ClickHouse server through `clickhousectl` (or falls back to SQLite when
-`clickhousectl` is not installed), starts a loopback dashboard server, and
-captures full-page screenshots without reading your local session logs.
+dataset and syncs only those files into a temporary SQLite database. It starts
+a loopback dashboard server, captures full-page screenshots, then removes the
+temporary directory. It ignores session discovery and database settings from
+your environment.
 
 Because this repository has no npm dependencies, install Playwright in a
 scratch directory once and point `PLAYWRIGHT_MODULE` at it:
 
 ```bash
-mkdir -p /tmp/tokenomics-playwright
-npm --prefix /tmp/tokenomics-playwright install playwright
-/tmp/tokenomics-playwright/node_modules/.bin/playwright install chromium
-PLAYWRIGHT_MODULE=/tmp/tokenomics-playwright/node_modules/playwright \
+playwright_dir="$(mktemp -d)"
+npm --prefix "$playwright_dir" install playwright
+"$playwright_dir/node_modules/.bin/playwright" install chromium
+PLAYWRIGHT_MODULE="$playwright_dir/node_modules/playwright" \
   node scripts/render-demo-screenshots.js
 ```
 
-Pass `--overview-output <path>` to capture the Overview page in the same run,
-`--db-engine sqlite` to force SQLite, or `--serve-only` to keep the synthetic
-dashboard running at `http://127.0.0.1:8795` for interactive inspection.
+Pass `--overview-output <path>` to capture the Overview page in the same run.
+Use `--serve-only` to inspect the demo at `http://127.0.0.1:8795` without
+Playwright. If that port is busy, choose another one with `--port`.
 
 The implementation is organized by responsibility:
 
