@@ -78,9 +78,8 @@ command to use. It does not edit shell startup files.
   tier.
 - Codex rate-limit consumption summaries when snapshots are present.
 - Observed Harness Coverage for Cursor Agent, Grok Build, and GitHub Copilot
-  CLI/VS Code session metadata. These sessions are explicitly `observed-only`:
-  usage is unavailable and they
-  never change exact token, request, cost, agent, or service-mode totals.
+  CLI/VS Code session metadata and reported counters. These `observed-only`
+  sessions never change exact token, request, cost, agent, or service-mode totals.
 
 Cost estimates are analytical aids, not billing statements. Subscription usage,
 negotiated rates, batch pricing, missing service-tier markers, and unrecognized
@@ -370,7 +369,14 @@ the final `session.usage_checkpoint`. VS Code discovery filters
 the journal to its final request metadata, and ignores response-array content.
 None of these adapters calls usage aggregation, creates service-mode rows, or
 contributes to exact token/cost totals. The dashboard labels this surface
-“Observed Harness Coverage” and states that usage is unavailable.
+“Observed Harness Coverage”.
+
+Run `tokenomics --source copilot --no-progress` or open **Observed** on the
+dashboard. GitHub Copilot CLI reports turns, output tokens, premium requests
+and AI units. VS Code reports requests, prompt and completion tokens, credits
+and tool rounds. Counters can be missing or partial. They describe the local
+journals and cannot establish billed usage. The next sync refreshes previously
+cached VS Code journals once to account for edits and truncations.
 
 ### omp (oh-my-pi)
 

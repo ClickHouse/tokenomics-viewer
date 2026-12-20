@@ -210,7 +210,7 @@
       <div class="service-mode-grid" id="service-mode-grid"></div>
     </section>
     <section id="observed-harness-section">
-      <div class="panel-head"><div class="panel-title-stack"><h2>Observed Harness Coverage</h2><div class="muted">Session metadata only; usage unavailable and excluded from token and cost totals.</div></div></div>
+      <div class="panel-head"><div class="panel-title-stack"><h2>Observed Harness Coverage</h2><div class="muted">Reported counters may be incomplete. Exact usage unavailable. These sessions are excluded from token and cost totals.</div></div></div>
       <div class="observed-harness-grid" id="observed-harness-grid"></div>
     </section>
     <section class="is-hidden" id="subscription-limits">
@@ -449,13 +449,20 @@
           ? ' · context ' + formatTokenCount(row.contextTokens) + (Number.isFinite(row.contextWindowTokens) ? '/' + formatTokenCount(row.contextWindowTokens) : '')
           : '';
         const native = [];
-        if (Number(row.requestCount || 0) > 0) native.push(formatTokenCount(row.requestCount) + ' recorded request' + (Number(row.requestCount) === 1 ? '' : 's'));
-        if (Number(row.premiumRequests || 0) > 0) native.push(formatTokenCount(row.premiumRequests) + ' premium request' + (Number(row.premiumRequests) === 1 ? '' : 's'));
-        if (Number(row.aiUnits || 0) > 0) native.push(Number(row.aiUnits).toLocaleString([], { maximumFractionDigits: 6 }) + ' AIU');
-        if (Number(row.reportedCopilotCredits || 0) > 0) native.push(Number(row.reportedCopilotCredits).toLocaleString([], { maximumFractionDigits: 6 }) + ' reported credits');
+        const label = row.agent === 'copilot-cli' ? 'GitHub Copilot CLI'
+          : row.agent === 'copilot-vscode' ? 'GitHub Copilot · VS Code' : row.agent + ' · ' + row.provider;
+        const unit = row.agent === 'copilot-cli' ? ' turn' : ' recorded request';
+        if (row.agent === 'copilot-cli' || row.agent === 'copilot-vscode') native.push(formatTokenCount(row.requestCount) + unit + (row.requestCount === 1 ? '' : 's'));
+        if (Number.isFinite(row.reportedOutputTokens)) native.push(formatTokenCount(row.reportedOutputTokens) + ' output tokens');
+        if (Number.isFinite(row.reportedPromptTokens)) native.push(formatTokenCount(row.reportedPromptTokens) + ' prompt tokens');
+        if (Number.isFinite(row.reportedCompletionTokens)) native.push(formatTokenCount(row.reportedCompletionTokens) + ' completion tokens');
+        if (Number.isFinite(row.reportedToolCallRounds)) native.push(formatTokenCount(row.reportedToolCallRounds) + ' tool round' + (row.reportedToolCallRounds === 1 ? '' : 's'));
+        if (Number.isFinite(row.premiumRequests)) native.push(formatTokenCount(row.premiumRequests) + ' premium request' + (Number(row.premiumRequests) === 1 ? '' : 's'));
+        if (Number.isFinite(row.aiUnits)) native.push(row.aiUnits.toLocaleString([], { maximumFractionDigits: 9 }) + ' AIU');
+        if (Number.isFinite(row.reportedCopilotCredits)) native.push(row.reportedCopilotCredits.toLocaleString([], { maximumFractionDigits: 9 }) + ' reported credits');
         const nativeLine = native.length ? '<div class="observed-harness-card-meta">' + esc(native.join(' · ')) + '</div>' : '';
         return '<article class="observed-harness-card"><div class="observed-harness-card-head"><span class="observed-harness-card-label">' +
-          esc(row.agent) + ' · ' + esc(row.provider) + '</span><strong>' + esc(String(sessions)) + ' session' + (sessions === 1 ? '' : 's') + '</strong></div>' +
+          esc(label) + '</span><strong>' + esc(String(sessions)) + ' session' + (sessions === 1 ? '' : 's') + '</strong></div>' +
           '<div class="observed-harness-card-meta">' + esc(model + ' · ' + project) + '</div>' +
           nativeLine + '<div class="observed-harness-card-meta">' + esc(timestamp + context + ' · exact usage unavailable') + '</div></article>';
       }).join('');
