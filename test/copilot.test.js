@@ -15,6 +15,7 @@ const {
 } = require("../app");
 const { webSummary } = require("../lib/dashboard");
 const { sourceFingerprint } = require("../lib/core/derivation");
+const { UNKNOWN_MODEL } = require("../lib/core/report-model");
 const { adapterForPath } = require("../lib/ingest/harnesses");
 const { defaultOptions } = require("./support/fixtures");
 
@@ -323,6 +324,9 @@ test("VS Code uses surviving request models before the current picker selection"
   for (const [model, edit] of [
     ["current", null],
     ["next", { kind: 3, k: ["requests", 0, "modelId"] }],
+    ["edited", { kind: 1, k: ["inputState", "selectedModel", "identifier"], v: "copilot/edited" }],
+    ["edited", { kind: 1, k: ["inputState", "selectedModel", "name"], v: "Display name" }],
+    [UNKNOWN_MODEL, { kind: 3, k: ["inputState", "selectedModel", "identifier"] }],
   ]) {
     if (edit) records.push(edit);
     writeJsonl(vscode, records);
