@@ -29,7 +29,7 @@ The installer does not use `sudo` or install npm packages. On the first run it:
 2. Adds launchers under `~/.local/bin`.
    On macOS, it also records the launcher for the native menu bar client under
    `~/Library/Application Support/Tokenomics Viewer`.
-3. Installs a private Node.js 26 runtime when the system Node.js is too old.
+3. Installs a private Node.js 26.15.1 runtime when the system Node.js is older than 26.15.1.
 4. Installs `clickhousectl`, selects stable ClickHouse, and starts the named
    `tokenomics` server.
 5. Imports supported exact-usage sessions and observed-only Cursor/Grok/Copilot
@@ -677,7 +677,7 @@ repository are ignored by `.gitignore`.
 
 Requirements:
 
-- Node.js 26 or newer
+- Node.js 26.15.1 or newer
 - No npm dependencies
 
 Run from a source checkout:

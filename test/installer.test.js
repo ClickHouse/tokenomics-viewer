@@ -71,3 +71,114 @@ test("one-line installer is offline-testable, repeatable, and preserves data", a
     /another installation is already running/,
   );
 });
+
+async function runInstallerWithReportedNode(version) {
+  const temporary = await fs.mkdtemp(Path.join(Os.tmpdir(), "tokenomics-node-pin-"));
+  const home = Path.join(temporary, "home");
+  const stub = Path.join(temporary, "node");
+  await fs.writeFile(stub, `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\\n' '${version}'
+  exit 0
+fi
+exit 0
+`);
+  await fs.chmod(stub, 0o755);
+  return execFile("/bin/sh", [Path.join(root, "install.sh")], {
+    env: {
+      ...process.env,
+      HOME: home,
+      TOKENOMICS_SOURCE_DIR: root,
+      TOKENOMICS_INSTALL_ROOT: Path.join(home, ".local", "share", "tokenomics-viewer"),
+      TOKENOMICS_BIN_DIR: Path.join(home, ".local", "bin"),
+      TOKENOMICS_NODE_BIN: stub,
+      TOKENOMICS_NO_LAUNCH: "1",
+      TOKENOMICS_MACOS_LAUNCHER_CONFIG: Path.join(temporary, "tokenomics-launch.json"),
+    },
+  });
+}
+
+test("installer pins Node.js to the CVE-2026-143945 fix", async () => {
+  const installer = await fs.readFile(Path.join(root, "install.sh"), "utf8");
+  const workflow = await fs.readFile(Path.join(root, ".github", "workflows", "macos.yml"), "utf8");
+  const manifest = JSON.parse(await fs.readFile(Path.join(root, "package.json"), "utf8"));
+
+  assert.match(installer, /NODE_DIST_VERSION=v26\.15\.1/);
+  assert.match(installer, /NODE_MIN_VERSION=26\.15\.1/);
+  assert.match(installer, /https:\/\/nodejs\.org\/dist\/\$NODE_DIST_VERSION\//);
+  assert.doesNotMatch(installer, /latest-v26\.x/);
+  assert.match(workflow, /node-version:\s*"26\.15\.1"/);
+  assert.equal(manifest.engines.node, ">=26.15.1");
+});
+
+test("installer rejects Node.js builds affected by CVE-2026-143945", async () => {
+  for (const version of ["v26.0.0", "v26.14.9", "v26.15.0", "v22.24.0", "v24.11.0"]) {
+    await assert.rejects(
+      runInstallerWithReportedNode(version),
+      (error) => {
+        assert.match(error.stderr, /TOKENOMICS_NODE_BIN must be Node\.js 26\.15\.1 or newer/);
+        return true;
+      },
+    );
+  }
+});
+
+test("installer accepts Node.js 26.15.1 and newer releases", async () => {
+  for (const version of ["v26.15.1", "v26.16.0", "v27.0.0"]) {
+    const result = await runInstallerWithReportedNode(version);
+    assert.match(result.stdout, /Tokenomics Viewer installed/);
+  }
+});
+
+async function runInstallerWithPathNode(version) {
+  const temporary = await fs.mkdtemp(Path.join(Os.tmpdir(), "tokenomics-node-path-"));
+  const home = Path.join(temporary, "home");
+  const stubDir = Path.join(temporary, "bin");
+  const curlMarker = Path.join(temporary, "curl-invoked");
+  await fs.mkdir(stubDir);
+  await fs.writeFile(Path.join(stubDir, "node"), `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\\n' '${version}'
+  exit 0
+fi
+exit 0
+`);
+  await fs.writeFile(Path.join(stubDir, "curl"), `#!/bin/sh
+touch '${curlMarker}'
+printf '%s\\n' 'curl blocked' >&2
+exit 1
+`);
+  await fs.chmod(Path.join(stubDir, "node"), 0o755);
+  await fs.chmod(Path.join(stubDir, "curl"), 0o755);
+  const env = {
+    ...process.env,
+    HOME: home,
+    PATH: `${stubDir}${Path.delimiter}${process.env.PATH}`,
+    TOKENOMICS_SOURCE_DIR: root,
+    TOKENOMICS_INSTALL_ROOT: Path.join(home, ".local", "share", "tokenomics-viewer"),
+    TOKENOMICS_BIN_DIR: Path.join(home, ".local", "bin"),
+    TOKENOMICS_NO_LAUNCH: "1",
+    TOKENOMICS_MACOS_LAUNCHER_CONFIG: Path.join(temporary, "tokenomics-launch.json"),
+  };
+  delete env.TOKENOMICS_NODE_BIN;
+  return {
+    curlMarker,
+    result: execFile("/bin/sh", [Path.join(root, "install.sh")], { env }),
+  };
+}
+
+test("installer replaces a vulnerable Node.js on PATH with 26.15.1", async () => {
+  const { curlMarker, result } = await runInstallerWithPathNode("v26.15.0");
+  await assert.rejects(result, (error) => {
+    assert.match(error.stderr, /curl blocked/);
+    return true;
+  });
+  assert.equal(await fs.access(curlMarker).then(() => true, () => false), true);
+});
+
+test("installer keeps a patched Node.js on PATH and does not download", async () => {
+  const { curlMarker, result } = await runInstallerWithPathNode("v26.15.1");
+  const installed = await result;
+  assert.match(installed.stdout, /Tokenomics Viewer installed/);
+  assert.equal(await fs.access(curlMarker).then(() => true, () => false), false);
+});
